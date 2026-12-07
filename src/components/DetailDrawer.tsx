@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { supabase } from "@/lib/supabase";
 import {
   MEMBER_STATUSES,
@@ -12,7 +12,8 @@ import { orderedEntries, labelFor, displayValue } from "@/lib/fields";
 /**
  * Slide-over showing every field of one submission. Used for both members and
  * enquiries. When `memberId` is provided, the committee can set a workflow
- * status and it is saved back to the memberships row.
+ * status and it is saved back to the memberships row. `children` render below
+ * the fields (the Enquiries page uses this for replies).
  */
 export function DetailDrawer({
   title,
@@ -24,6 +25,7 @@ export function DetailDrawer({
   canEditStatus = true,
   onClose,
   onStatusSaved,
+  children,
 }: {
   title: string;
   subtitle?: string;
@@ -34,6 +36,7 @@ export function DetailDrawer({
   canEditStatus?: boolean;
   onClose: () => void;
   onStatusSaved?: (status: MemberStatus) => void;
+  children?: ReactNode;
 }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -144,6 +147,7 @@ export function DetailDrawer({
               </div>
             ))}
           </dl>
+          {children}
         </div>
       </aside>
     </div>

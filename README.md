@@ -20,6 +20,9 @@ Innovation. Reads the membership applications submitted through the website's
    - `VITE_SUPABASE_ANON_KEY` — anon public key (Settings → API)
 4. The website repo (`asme-site`) needs `SUPABASE_URL` and
    `SUPABASE_SERVICE_ROLE_KEY` set so its `/api/join` route can insert rows.
+5. **Enquiry replies** (optional): replying to enquiries from the CRM sends
+   through ASME's Microsoft 365. See
+   [`docs/enquiry-replies-setup.md`](docs/enquiry-replies-setup.md).
 
 ## Develop
 
