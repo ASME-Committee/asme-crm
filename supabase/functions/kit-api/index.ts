@@ -39,9 +39,89 @@ async function kit(path: string, init: RequestInit = {}) {
     },
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
-  if (!res.ok) throw new Error(`Kit ${path} → ${res.status}: ${text.slice(0, 300)}`);
-  return data;
+  // Check status before parsing: Kit's 429 body is plain text ("Retry later"),
+  // which JSON.parse would turn into a misleading syntax error.
+  if (!res.ok) {
+    throw Object.assign(new Error(`Kit ${path} → ${res.status}: ${text.slice(0, 300)}`), {
+      status: res.status,
+    });
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+type KitStats = {
+  recipients: number;
+  open_rate: number;
+  emails_opened: number;
+  click_rate: number;
+  unsubscribe_rate: number;
+  unsubscribes: number;
+  total_clicks: number;
+  open_tracking_disabled?: boolean;
+  click_tracking_disabled?: boolean;
+};
+type SentBroadcast = { id: number; subject: string; send_at: string | null; stats: KitStats };
+
+// Kit's docs don't say whether rates are percentages (56.3) or fractions
+// (0.563). Infer it from the data: open_rate should match emails_opened /
+// recipients on one of the two scales, and the two differ by 100x.
+function rateScale(list: SentBroadcast[]): number {
+  let votes = 0;
+  for (const b of list) {
+    const s = b.stats;
+    if (!s?.recipients || !s.emails_opened || !s.open_rate) continue;
+    const frac = s.emails_opened / s.recipients;
+    votes += Math.abs(s.open_rate - frac) < Math.abs(s.open_rate - frac * 100) ? 1 : -1;
+  }
+  return votes > 0 ? 100 : 1;
+}
+
+// Every completed broadcast with stats, newest first, rates as percentages.
+// The bulk stats endpoint can be refused (403) on some Kit plans; fall back to
+// listing broadcasts and fetching stats one by one, capped to stay well under
+// Kit's 120 requests/minute limit.
+async function sentBroadcasts(): Promise<{ broadcasts: SentBroadcast[]; partial: boolean }> {
+  let list: SentBroadcast[] = [];
+  let partial = false;
+  try {
+    let after = "";
+    for (let page = 0; page < 5; page++) {
+      const d = await kit(`/broadcasts/stats?status=completed&per_page=500${after && `&after=${after}`}`);
+      list.push(...(d.broadcasts ?? []));
+      if (!d.pagination?.has_next_page) break;
+      after = encodeURIComponent(d.pagination.end_cursor);
+    }
+  } catch (e) {
+    if ((e as { status?: number }).status !== 403) throw e;
+    const d = await kit("/broadcasts?status=completed&slim=true&per_page=500");
+    const all = ((d.broadcasts ?? []) as { id: number; subject: string; send_at: string | null; published_at: string | null; created_at: string }[])
+      .map((b) => ({ ...b, send_at: b.send_at ?? b.published_at ?? b.created_at }))
+      .sort((a, b) => (b.send_at ?? "").localeCompare(a.send_at ?? ""));
+    partial = all.length > 20;
+    list = await Promise.all(
+      all.slice(0, 20).map(async (b) => {
+        const s = await kit(`/broadcasts/${b.id}/stats`);
+        return { id: b.id, subject: b.subject, send_at: b.send_at, stats: s.broadcast?.stats ?? s.stats };
+      }),
+    );
+  }
+  const scale = rateScale(list);
+  const broadcasts = list
+    .map((b) => ({
+      ...b,
+      stats: {
+        ...b.stats,
+        open_rate: b.stats.open_rate * scale,
+        click_rate: b.stats.click_rate * scale,
+        unsubscribe_rate: b.stats.unsubscribe_rate * scale,
+        // People who clicked at least once. Kit gives only the rate and
+        // total_clicks (which counts repeat clicks); this matches the
+        // "Clicked" figure in Kit's own engagement funnel.
+        clicked: Math.round(((b.stats.click_rate * scale) / 100) * b.stats.recipients),
+      },
+    }))
+    .sort((a, b) => (b.send_at ?? "").localeCompare(a.send_at ?? ""));
+  return { broadcasts, partial };
 }
 
 // Find-or-create the newsletter tag, return its id.
@@ -90,9 +170,22 @@ Deno.serve(async (req) => {
         const total = await kit("/subscribers?include_total_count=true&per_page=1");
         const tagId = await newsletterTagId();
         const tagged = await kit(`/tags/${tagId}/subscribers?include_total_count=true&per_page=1`);
+        // Kit's broadcast stats have no bounce figure, so report bounced
+        // subscribers account-wide. Isolated so a failure here can't blank
+        // the whole Newsletter page.
+        let bounced: number | null = null;
+        let bounced_error: string | null = null;
+        try {
+          const b = await kit("/subscribers?status=bounced&include_total_count=true&per_page=1");
+          bounced = b.pagination?.total_count ?? 0;
+        } catch (e) {
+          bounced_error = String(e instanceof Error ? e.message : e);
+        }
         return json({
           total: total.pagination?.total_count ?? 0,
           tagged: tagged.pagination?.total_count ?? 0,
+          bounced,
+          bounced_error,
         });
       }
 
@@ -141,6 +234,30 @@ Deno.serve(async (req) => {
       case "stats": {
         const stats = await kit(`/broadcasts/${body.kit_broadcast_id}/stats`);
         return json({ stats: stats.broadcast?.stats ?? stats.stats ?? {} });
+      }
+
+      case "broadcasts": {
+        return json(await sentBroadcasts());
+      }
+
+      case "clicks": {
+        const bid = Number(body.kit_broadcast_id);
+        if (!Number.isInteger(bid)) return json({ error: "kit_broadcast_id must be a number" }, 400);
+        const clicks: { url: string; unique_clicks: number }[] = [];
+        let after = "";
+        for (let page = 0; page < 5; page++) {
+          const d = await kit(`/broadcasts/${bid}/clicks${after && `?after=${after}`}`);
+          clicks.push(
+            ...(d.broadcast?.clicks ?? [])
+              // In-email jump links (#section) are tracked too but never "clicked out".
+              .filter((c: { url: string }) => !c.url.startsWith("#"))
+              .map((c: { url: string; unique_clicks: number }) => ({ url: c.url, unique_clicks: c.unique_clicks })),
+          );
+          if (!d.pagination?.has_next_page) break;
+          after = encodeURIComponent(d.pagination.end_cursor);
+        }
+        clicks.sort((a, b) => b.unique_clicks - a.unique_clicks);
+        return json({ clicks });
       }
 
       default:

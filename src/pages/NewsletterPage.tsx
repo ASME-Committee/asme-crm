@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { fetchAll } from "@/lib/db";
 import type { Membership } from "@/lib/types";
@@ -6,11 +6,13 @@ import { memberName, fieldText } from "@/lib/fields";
 import {
   BLOCK_LABEL,
   emptyBlock,
+  pct,
   renderEmail,
   type Block,
   type BlockType,
 } from "@/lib/newsletter";
-import { Page, PageHeader, Card, Button, StatCard, ErrorBanner } from "@/components/ui";
+import { Page, PageHeader, Card, Button, StatCard, ErrorBanner, EmptyRow } from "@/components/ui";
+import { EngagementFunnel } from "@/components/EngagementFunnel";
 
 type Issue = {
   id: string;
@@ -23,18 +25,43 @@ type Issue = {
   sent_at: string | null;
 };
 
+type SentEmail = {
+  id: number;
+  subject: string;
+  send_at: string | null;
+  stats: {
+    recipients: number;
+    open_rate: number;
+    emails_opened: number;
+    click_rate: number;
+    unsubscribes: number;
+    clicked: number;
+    open_tracking_disabled?: boolean;
+    click_tracking_disabled?: boolean;
+  };
+};
+type LinkClick = { url: string; unique_clicks: number };
+
 const BLOCK_TYPES: BlockType[] = ["heading", "text", "button", "image"];
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 async function kit(body: Record<string, unknown>) {
   const { data, error } = await supabase.functions.invoke("kit-api", { body });
-  if (error) throw new Error("kit-api not reachable (is the function deployed?)");
+  if (error) {
+    // A non-2xx reply still carries the function's own { error } message in
+    // its body; surface that instead of a generic "not reachable".
+    const res = (error as { context?: unknown }).context;
+    const detail = res instanceof Response ? await res.json().catch(() => null) : null;
+    throw new Error(detail?.error ?? `kit-api not reachable: ${error.message}`);
+  }
   if (data?.error) throw new Error(data.error);
   return data;
 }
 
 export function NewsletterPage() {
   const [issues, setIssues] = useState<Issue[]>([]);
-  const [counts, setCounts] = useState<{ total: number; tagged: number } | null>(null);
+  const [counts, setCounts] = useState<{ total: number; tagged: number; bounced: number | null; bouncedError: string | null } | null>(null);
   const [kitReady, setKitReady] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -46,6 +73,13 @@ export function NewsletterPage() {
   const [blocks, setBlocks] = useState<Block[]>([emptyBlock("text")]);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+
+  // Sent-email metrics, straight from Kit (includes issues written in Kit itself)
+  const [sent, setSent] = useState<{ broadcasts: SentEmail[]; partial: boolean } | null>(null);
+  const [sentError, setSentError] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [clicks, setClicks] = useState<Record<number, LinkClick[] | string>>({});
 
   async function loadIssues() {
     const { data, error } = await supabase
@@ -60,13 +94,42 @@ export function NewsletterPage() {
     loadIssues();
     kit({ action: "count" })
       .then((d) => {
-        setCounts({ total: d.total, tagged: d.tagged });
+        setCounts({ total: d.total, tagged: d.tagged, bounced: d.bounced, bouncedError: d.bounced_error });
         setKitReady(true);
       })
-      .catch(() => setKitReady(false));
+      .catch((e) => {
+        setKitReady(false);
+        setError(errorText(e));
+      });
+    kit({ action: "broadcasts" })
+      .then(setSent)
+      .catch((e) => setSentError(errorText(e)));
   }, []);
 
   const html = useMemo(() => renderEmail(subject || "Subject line", blocks), [subject, blocks]);
+
+  const crmBroadcastIds = useMemo(
+    () => new Set(issues.map((i) => i.kit_broadcast_id).filter(Boolean)),
+    [issues],
+  );
+  const recent = useMemo(
+    () => (sent?.broadcasts ?? []).filter((b) => b.stats.recipients > 0).slice(0, 6),
+    [sent],
+  );
+  const selected = sent?.broadcasts.find((b) => b.id === selectedId) ?? sent?.broadcasts[0] ?? null;
+  const avg = (f: (b: SentEmail) => number) => recent.reduce((s, b) => s + f(b), 0) / recent.length;
+
+  async function toggleClicks(bid: number) {
+    if (openId === bid) return setOpenId(null);
+    setOpenId(bid);
+    if (clicks[bid]) return;
+    try {
+      const d = await kit({ action: "clicks", kit_broadcast_id: bid });
+      setClicks((c) => ({ ...c, [bid]: d.clicks }));
+    } catch (e) {
+      setClicks((c) => ({ ...c, [bid]: errorText(e) }));
+    }
+  }
 
   function resetComposer() {
     setId(null);
@@ -175,7 +238,7 @@ export function NewsletterPage() {
         setNotice(`Syncing to Kit… ${done}/${subs.length}`);
       }
       const c = await kit({ action: "count" });
-      setCounts({ total: c.total, tagged: c.tagged });
+      setCounts({ total: c.total, tagged: c.tagged, bounced: c.bounced, bouncedError: c.bounced_error });
       setNotice(`Synced ${subs.length} members to Kit.`);
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e));
@@ -195,6 +258,7 @@ export function NewsletterPage() {
             and set <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">KIT_API_KEY</code>, then
             reload. Until then you can't compose here.
           </p>
+          {error && <p className="mx-auto mt-3 max-w-md text-xs text-rose-600">{error}</p>}
         </Card>
       </Page>
     );
@@ -217,9 +281,14 @@ export function NewsletterPage() {
         <p className="mb-4 rounded-lg bg-emerald-50 px-4 py-2 text-sm text-emerald-800">{notice}</p>
       )}
 
-      <div className="mb-6 grid grid-cols-2 gap-4 sm:grid-cols-3">
+      <div className="mb-6 grid grid-cols-2 gap-4 sm:grid-cols-4">
         <StatCard label="Kit subscribers" value={counts ? counts.total.toLocaleString() : "…"} />
         <StatCard label="Newsletter audience" value={counts ? counts.tagged.toLocaleString() : "…"} hint="Tagged 'newsletter'" />
+        <StatCard
+          label="Bounced"
+          value={counts ? (counts.bounced ?? "—").toLocaleString() : "…"}
+          hint={counts?.bouncedError ? `Couldn't load: ${counts.bouncedError}` : "Addresses Kit can no longer deliver to"}
+        />
         <StatCard label="Issues" value={issues.length} />
       </div>
 
@@ -315,6 +384,172 @@ export function NewsletterPage() {
           <iframe title="preview" srcDoc={html} className="h-[560px] w-full border-0" />
         </Card>
       </div>
+
+      {/* Sent emails, with metrics from Kit */}
+      <Card className="mt-6 overflow-hidden">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-100 px-5 py-3">
+          <h2 className="text-sm font-semibold text-ink">Sent emails</h2>
+          {recent.length > 0 && (
+            <span className="text-xs text-slate-500">
+              Last {recent.length}: avg open {pct(avg((b) => b.stats.open_rate))} · avg click{" "}
+              {pct(avg((b) => b.stats.click_rate))}
+            </span>
+          )}
+        </div>
+        {selected && !sentError && (
+          <div className="border-b border-slate-100 px-5 py-5">
+            <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="text-sm font-semibold text-ink">Engagement funnel</h3>
+              <span className="min-w-0 truncate text-xs text-slate-500">
+                {selected.subject}
+                {sent && sent.broadcasts.length > 1 && " · select an email below to compare"}
+              </span>
+            </div>
+            <EngagementFunnel
+              received={selected.stats.recipients}
+              opened={selected.stats.open_tracking_disabled ? null : selected.stats.emails_opened}
+              openRate={selected.stats.open_rate}
+              clicked={selected.stats.click_tracking_disabled ? null : selected.stats.clicked}
+              clickRate={selected.stats.click_rate}
+            />
+          </div>
+        )}
+        {sentError ? (
+          <p className="px-5 py-4 text-sm text-rose-700">Couldn't load email metrics: {sentError}</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[40rem] text-left text-sm">
+              <thead className="text-xs uppercase tracking-wide text-slate-400">
+                <tr>
+                  <th className="px-5 py-2 font-medium">Email</th>
+                  <th className="px-3 py-2 text-right font-medium">Recipients</th>
+                  <th className="px-3 py-2 text-right font-medium">Opened</th>
+                  <th className="px-3 py-2 text-right font-medium">Clicked</th>
+                  <th className="px-3 py-2 text-right font-medium">Unsubscribed</th>
+                  <th className="px-5 py-2" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sent === null ? (
+                  <EmptyRow colSpan={6} text="Loading metrics from Kit…" />
+                ) : sent.broadcasts.length === 0 ? (
+                  <EmptyRow colSpan={6} text="Nothing has been sent from Kit yet." />
+                ) : (
+                  sent.broadcasts.map((b) => {
+                    const s = b.stats;
+                    const c = clicks[b.id];
+                    return (
+                      <Fragment key={b.id}>
+                        <tr
+                          onClick={() => setSelectedId(b.id)}
+                          className={`cursor-pointer ${b.id === selected?.id ? "bg-brand-wash/60" : "hover:bg-slate-50"}`}
+                        >
+                          <td className="px-5 py-3">
+                            <div className="font-medium text-slate-900">{b.subject}</div>
+                            <div className="text-xs text-slate-400">
+                              {b.send_at
+                                ? new Date(b.send_at).toLocaleDateString(undefined, {
+                                    day: "numeric",
+                                    month: "short",
+                                    year: "numeric",
+                                  })
+                                : "—"}
+                              {crmBroadcastIds.has(String(b.id)) && (
+                                <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">
+                                  Composed in CRM
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums">{s.recipients.toLocaleString()}</td>
+                          <td className="px-3 py-3 text-right tabular-nums">
+                            {s.open_tracking_disabled ? (
+                              <span title="Open tracking was off for this email">—</span>
+                            ) : (
+                              <>
+                                {pct(s.open_rate)}
+                                <div className="text-xs text-slate-400">{s.emails_opened.toLocaleString()}</div>
+                              </>
+                            )}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums">
+                            {s.click_tracking_disabled ? (
+                              <span title="Click tracking was off for this email">—</span>
+                            ) : (
+                              pct(s.click_rate)
+                            )}
+                          </td>
+                          <td className="px-3 py-3 text-right tabular-nums">{s.unsubscribes.toLocaleString()}</td>
+                          <td className="whitespace-nowrap px-5 py-3 text-right text-xs font-medium">
+                            <button onClick={() => toggleClicks(b.id)} className="text-slate-500 hover:text-slate-800">
+                              {openId === b.id ? "Hide links" : "Links"}
+                            </button>
+                            <a
+                              href={`https://app.kit.com/campaigns/${b.id}/reports`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="ml-3 text-brand-deep hover:underline"
+                            >
+                              Kit report
+                            </a>
+                          </td>
+                        </tr>
+                        {openId === b.id && (
+                          <tr className="bg-slate-50/60">
+                            <td colSpan={6} className="px-5 py-3">
+                              {c === undefined ? (
+                                <p className="text-xs text-slate-400">Loading link clicks…</p>
+                              ) : typeof c === "string" ? (
+                                <p className="text-xs text-rose-600">Couldn't load link clicks: {c}</p>
+                              ) : c.length === 0 ? (
+                                <p className="text-xs text-slate-400">No link clicks recorded.</p>
+                              ) : (
+                                <ul className="space-y-1.5">
+                                  {c.map((l) => (
+                                    <li key={l.url} className="flex items-center gap-3 text-xs">
+                                      {/^https?:\/\//.test(l.url) ? (
+                                        <a
+                                          href={l.url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          title={l.url}
+                                          className="w-1/2 truncate text-slate-700 hover:underline"
+                                        >
+                                          {l.url}
+                                        </a>
+                                      ) : (
+                                        <span title={l.url} className="w-1/2 truncate text-slate-700">{l.url}</span>
+                                      )}
+                                      <div className="h-1.5 flex-1 rounded-full bg-slate-200">
+                                        <div
+                                          className="h-1.5 rounded-full bg-brand"
+                                          style={{ width: `${(l.unique_clicks / Math.max(c[0].unique_clicks, 1)) * 100}%` }}
+                                        />
+                                      </div>
+                                      <span className="w-20 text-right tabular-nums text-slate-600">
+                                        {l.unique_clicks.toLocaleString()} {l.unique_clicks === 1 ? "person" : "people"}
+                                      </span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {sent?.partial && (
+          <p className="border-t border-slate-100 px-5 py-2 text-xs text-slate-400">
+            Showing the 20 most recent emails. Older ones are in Kit.
+          </p>
+        )}
+      </Card>
 
       {/* Past issues */}
       <Card className="mt-6 overflow-hidden">
