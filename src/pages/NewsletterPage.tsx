@@ -6,11 +6,13 @@ import { memberName, fieldText } from "@/lib/fields";
 import {
   BLOCK_LABEL,
   emptyBlock,
+  pct,
   renderEmail,
   type Block,
   type BlockType,
 } from "@/lib/newsletter";
 import { Page, PageHeader, Card, Button, StatCard, ErrorBanner, EmptyRow } from "@/components/ui";
+import { EngagementFunnel } from "@/components/EngagementFunnel";
 
 type Issue = {
   id: string;
@@ -33,6 +35,7 @@ type SentEmail = {
     emails_opened: number;
     click_rate: number;
     unsubscribes: number;
+    clicked: number;
     open_tracking_disabled?: boolean;
     click_tracking_disabled?: boolean;
   };
@@ -42,9 +45,6 @@ type LinkClick = { url: string; unique_clicks: number };
 const BLOCK_TYPES: BlockType[] = ["heading", "text", "button", "image"];
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-// Round half up like Kit's own reports; toFixed alone turns 5.35 into "5.3"
-// because 5.35 is stored as 5.3499999…
-const pct = (n: number) => `${(Math.round((n + Number.EPSILON) * 10) / 10).toFixed(1)}%`;
 
 async function kit(body: Record<string, unknown>) {
   const { data, error } = await supabase.functions.invoke("kit-api", { body });
@@ -61,7 +61,7 @@ async function kit(body: Record<string, unknown>) {
 
 export function NewsletterPage() {
   const [issues, setIssues] = useState<Issue[]>([]);
-  const [counts, setCounts] = useState<{ total: number; tagged: number } | null>(null);
+  const [counts, setCounts] = useState<{ total: number; tagged: number; bounced: number | null; bouncedError: string | null } | null>(null);
   const [kitReady, setKitReady] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -78,6 +78,7 @@ export function NewsletterPage() {
   const [sent, setSent] = useState<{ broadcasts: SentEmail[]; partial: boolean } | null>(null);
   const [sentError, setSentError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [clicks, setClicks] = useState<Record<number, LinkClick[] | string>>({});
 
   async function loadIssues() {
@@ -93,7 +94,7 @@ export function NewsletterPage() {
     loadIssues();
     kit({ action: "count" })
       .then((d) => {
-        setCounts({ total: d.total, tagged: d.tagged });
+        setCounts({ total: d.total, tagged: d.tagged, bounced: d.bounced, bouncedError: d.bounced_error });
         setKitReady(true);
       })
       .catch((e) => {
@@ -115,6 +116,7 @@ export function NewsletterPage() {
     () => (sent?.broadcasts ?? []).filter((b) => b.stats.recipients > 0).slice(0, 6),
     [sent],
   );
+  const selected = sent?.broadcasts.find((b) => b.id === selectedId) ?? sent?.broadcasts[0] ?? null;
   const avg = (f: (b: SentEmail) => number) => recent.reduce((s, b) => s + f(b), 0) / recent.length;
 
   async function toggleClicks(bid: number) {
@@ -236,7 +238,7 @@ export function NewsletterPage() {
         setNotice(`Syncing to Kit… ${done}/${subs.length}`);
       }
       const c = await kit({ action: "count" });
-      setCounts({ total: c.total, tagged: c.tagged });
+      setCounts({ total: c.total, tagged: c.tagged, bounced: c.bounced, bouncedError: c.bounced_error });
       setNotice(`Synced ${subs.length} members to Kit.`);
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e));
@@ -279,9 +281,14 @@ export function NewsletterPage() {
         <p className="mb-4 rounded-lg bg-emerald-50 px-4 py-2 text-sm text-emerald-800">{notice}</p>
       )}
 
-      <div className="mb-6 grid grid-cols-2 gap-4 sm:grid-cols-3">
+      <div className="mb-6 grid grid-cols-2 gap-4 sm:grid-cols-4">
         <StatCard label="Kit subscribers" value={counts ? counts.total.toLocaleString() : "…"} />
         <StatCard label="Newsletter audience" value={counts ? counts.tagged.toLocaleString() : "…"} hint="Tagged 'newsletter'" />
+        <StatCard
+          label="Bounced"
+          value={counts ? (counts.bounced ?? "—").toLocaleString() : "…"}
+          hint={counts?.bouncedError ? `Couldn't load: ${counts.bouncedError}` : "Addresses Kit can no longer deliver to"}
+        />
         <StatCard label="Issues" value={issues.length} />
       </div>
 
@@ -389,6 +396,24 @@ export function NewsletterPage() {
             </span>
           )}
         </div>
+        {selected && !sentError && (
+          <div className="border-b border-slate-100 px-5 py-5">
+            <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+              <h3 className="text-sm font-semibold text-ink">Engagement funnel</h3>
+              <span className="min-w-0 truncate text-xs text-slate-500">
+                {selected.subject}
+                {sent && sent.broadcasts.length > 1 && " · select an email below to compare"}
+              </span>
+            </div>
+            <EngagementFunnel
+              received={selected.stats.recipients}
+              opened={selected.stats.open_tracking_disabled ? null : selected.stats.emails_opened}
+              openRate={selected.stats.open_rate}
+              clicked={selected.stats.click_tracking_disabled ? null : selected.stats.clicked}
+              clickRate={selected.stats.click_rate}
+            />
+          </div>
+        )}
         {sentError ? (
           <p className="px-5 py-4 text-sm text-rose-700">Couldn't load email metrics: {sentError}</p>
         ) : (
@@ -415,7 +440,10 @@ export function NewsletterPage() {
                     const c = clicks[b.id];
                     return (
                       <Fragment key={b.id}>
-                        <tr className="hover:bg-slate-50">
+                        <tr
+                          onClick={() => setSelectedId(b.id)}
+                          className={`cursor-pointer ${b.id === selected?.id ? "bg-brand-wash/60" : "hover:bg-slate-50"}`}
+                        >
                           <td className="px-5 py-3">
                             <div className="font-medium text-slate-900">{b.subject}</div>
                             <div className="text-xs text-slate-400">

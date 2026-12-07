@@ -77,3 +77,9 @@ export function renderEmail(subject: string, blocks: Block[]): string {
   </table>
 </body></html>`;
 }
+
+/** A percentage to one decimal place, rounding half up like Kit's reports
+ * (toFixed alone turns 5.35 into "5.3" because 5.35 is stored as 5.3499…). */
+export function pct(n: number): string {
+  return `${(Math.round((n + Number.EPSILON) * 10) / 10).toFixed(1)}%`;
+}

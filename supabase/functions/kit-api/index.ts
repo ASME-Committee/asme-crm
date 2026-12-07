@@ -114,6 +114,10 @@ async function sentBroadcasts(): Promise<{ broadcasts: SentBroadcast[]; partial:
         open_rate: b.stats.open_rate * scale,
         click_rate: b.stats.click_rate * scale,
         unsubscribe_rate: b.stats.unsubscribe_rate * scale,
+        // People who clicked at least once. Kit gives only the rate and
+        // total_clicks (which counts repeat clicks); this matches the
+        // "Clicked" figure in Kit's own engagement funnel.
+        clicked: Math.round(((b.stats.click_rate * scale) / 100) * b.stats.recipients),
       },
     }))
     .sort((a, b) => (b.send_at ?? "").localeCompare(a.send_at ?? ""));
@@ -166,9 +170,22 @@ Deno.serve(async (req) => {
         const total = await kit("/subscribers?include_total_count=true&per_page=1");
         const tagId = await newsletterTagId();
         const tagged = await kit(`/tags/${tagId}/subscribers?include_total_count=true&per_page=1`);
+        // Kit's broadcast stats have no bounce figure, so report bounced
+        // subscribers account-wide. Isolated so a failure here can't blank
+        // the whole Newsletter page.
+        let bounced: number | null = null;
+        let bounced_error: string | null = null;
+        try {
+          const b = await kit("/subscribers?status=bounced&include_total_count=true&per_page=1");
+          bounced = b.pagination?.total_count ?? 0;
+        } catch (e) {
+          bounced_error = String(e instanceof Error ? e.message : e);
+        }
         return json({
           total: total.pagination?.total_count ?? 0,
           tagged: tagged.pagination?.total_count ?? 0,
+          bounced,
+          bounced_error,
         });
       }
 
