@@ -182,6 +182,9 @@ export function MonthCalendar({
             <span className={`h-2 w-2 rounded-full ${NO_PILLAR_STYLE.dot}`} />
             No pillar
           </span>
+          <span className="inline-flex items-center gap-1.5">
+            <ClockIcon /> Scheduled
+          </span>
           <span className="inline-flex items-center gap-1.5">✓ Posted</span>
         </div>
       </div>
@@ -228,6 +231,7 @@ export function MonthCalendar({
 /** One post on the calendar: time + title, coloured by pillar. */
 function PostChip({ post, onClick }: { post: LinkedInPost; onClick: () => void }) {
   const posted = post.status === "posted";
+  const scheduled = post.status === "scheduled";
   return (
     <button
       onClick={onClick}
@@ -236,12 +240,32 @@ function PostChip({ post, onClick }: { post: LinkedInPost; onClick: () => void }
         pillarStyle(post.pillar).chip
       } ${posted ? "opacity-60" : ""}`}
     >
-      <span className="block font-semibold">
-        {posted ? "✓ " : ""}
+      <span className="flex items-center gap-1 font-semibold">
+        {posted && <span aria-label="Posted">✓</span>}
+        {scheduled && <ClockIcon />}
         {timeLabel(post.scheduled_at!)}
       </span>
       <span className="line-clamp-2 break-words">{postTitle(post)}</span>
     </button>
+  );
+}
+
+/** Small clock marking a post that's scheduled to go out. */
+function ClockIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      className="h-3 w-3 shrink-0"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      role="img"
+      aria-label="Scheduled"
+    >
+      <circle cx="8" cy="8" r="6.25" />
+      <path d="M8 4.75V8l2.25 1.5" />
+    </svg>
   );
 }
 
