@@ -4,6 +4,10 @@ import type { ContactMessage } from "@/lib/types";
 import { fieldText, displayValue } from "@/lib/fields";
 import { submissionsToCsv, downloadCsv } from "@/lib/csv";
 import { DetailDrawer } from "@/components/DetailDrawer";
+import { EnquiryReplyPanel } from "@/components/EnquiryReplyPanel";
+import { fetchReplies, type EnquiryReply } from "@/lib/enquiries";
+import { canEdit } from "@/lib/access";
+import { useCurrentAccess } from "@/lib/access-context";
 import { Page, PageHeader, Button, SearchInput, ErrorBanner, EmptyRow, Card } from "@/components/ui";
 
 export function EnquiriesPage() {
@@ -12,14 +16,30 @@ export function EnquiriesPage() {
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<ContactMessage | null>(null);
+  const [replies, setReplies] = useState<EnquiryReply[]>([]);
+  const [repliesMissing, setRepliesMissing] = useState(false);
+  const [repliesError, setRepliesError] = useState<string | null>(null);
+  const access = useCurrentAccess();
 
   async function load() {
     setLoading(true);
-    const { data, error } = await fetchAll<ContactMessage>("contact_messages", "id, created_at, data");
+    const [{ data, error }, r] = await Promise.all([
+      fetchAll<ContactMessage>("contact_messages", "id, created_at, data"),
+      fetchReplies(),
+    ]);
     if (error) setError(error.message);
     else setRows(data ?? []);
+    setReplies(r.replies);
+    setRepliesMissing(r.missingTable);
+    setRepliesError(r.error);
     setLoading(false);
   }
+
+  const repliesByEnquiry = useMemo(() => {
+    const map = new Map<string, EnquiryReply[]>();
+    for (const r of replies) map.set(r.enquiry_id, [...(map.get(r.enquiry_id) ?? []), r]);
+    return map;
+  }, [replies]);
 
   useEffect(() => {
     load();
@@ -70,6 +90,7 @@ export function EnquiriesPage() {
       </div>
 
       {error && <ErrorBanner message={error} />}
+      {repliesError && <ErrorBanner message={`Couldn't load reply history: ${repliesError}`} />}
 
       <Card className="overflow-hidden">
         <div className="overflow-x-auto">
@@ -97,6 +118,15 @@ export function EnquiriesPage() {
                     <td className="px-4 py-3">
                       <div className="font-medium text-slate-900">{fieldText(m.data, "name")}</div>
                       <div className="text-xs text-slate-400">{fieldText(m.data, "email")}</div>
+                      {repliesByEnquiry.has(m.id) && (
+                        <span className="mt-1 inline-block rounded-full bg-brand-wash px-2 py-0.5 text-[11px] font-medium text-brand-deep">
+                          Replied{" "}
+                          {new Date(repliesByEnquiry.get(m.id)![0].sent_at).toLocaleDateString("en-AU", {
+                            day: "numeric",
+                            month: "short",
+                          })}
+                        </span>
+                      )}
                     </td>
                     <td className="hidden max-w-[14rem] px-4 py-3 text-slate-600 md:table-cell">
                       {displayValue(m.data.reasons)}
@@ -122,7 +152,16 @@ export function EnquiriesPage() {
           createdAt={selected.created_at}
           data={selected.data}
           onClose={() => setSelected(null)}
-        />
+        >
+          <EnquiryReplyPanel
+            key={selected.id}
+            enquiry={selected}
+            replies={repliesByEnquiry.get(selected.id) ?? []}
+            canSend={canEdit(access.role)}
+            missingTable={repliesMissing}
+            onSent={(r) => r && setReplies((rs) => [r, ...rs])}
+          />
+        </DetailDrawer>
       )}
     </Page>
   );
